@@ -1,0 +1,121 @@
+name: Build demise.jar
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Fallback 1: find the project wherever it is, and repair the usual repo mistakes.
+      - name: Prepare project
+        shell: bash
+        run: |
+          dir=""
+          for f in settings.gradle settings.gradle.kts build.gradle; do
+            if [ -f "$f" ]; then dir="."; break; fi
+          done
+          if [ -z "$dir" ]; then
+            hit="$(find . -maxdepth 4 \( -name settings.gradle -o -name build.gradle \) -not -path './.git/*' | head -n 1)"
+            if [ -n "$hit" ]; then dir="$(dirname "$hit")"; fi
+          fi
+          if [ -z "$dir" ]; then
+            for z in ./*.zip; do
+              if [ -f "$z" ]; then
+                out="./_unzipped/$(basename "$z" .zip)"
+                mkdir -p "$out"
+                unzip -q -o "$z" -d "$out"
+              fi
+            done
+            hit="$(find ./_unzipped -maxdepth 4 \( -name settings.gradle -o -name build.gradle \) 2>/dev/null | head -n 1)"
+            if [ -n "$hit" ]; then dir="$(dirname "$hit")"; fi
+          fi
+          if [ -z "$dir" ]; then
+            echo "::error::No Gradle project found (looked in the repo root, sub-folders and .zip files)"
+            exit 1
+          fi
+          echo "Project folder: $dir"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          cd "$dir"
+
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
+            echo "::warning::settings.gradle was missing, creating one"
+            cat > settings.gradle <<'EOS'
+          pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  maven { url = 'https://maven.minecraftforge.net/' }
+              }
+          }
+          rootProject.name = 'demise'
+          EOS
+          fi
+
+          if [ -f gradlew ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+          fi
+
+      # Fallback 2: a plain Gradle install in case the wrapper is missing, broken or blocked.
+      - name: Install backup Gradle 8.8
+        shell: bash
+        continue-on-error: true
+        run: |
+          curl -fsSL --retry 3 -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.8-bin.zip
+          sudo unzip -q /tmp/gradle.zip -d /opt
+
+      # Fallback 3: retry, then retry with fresh dependencies, then retry with the backup Gradle.
+      - name: Build
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          attempts=(
+            "./gradlew build --no-daemon --stacktrace"
+            "./gradlew build --no-daemon --stacktrace --refresh-dependencies"
+            "/opt/gradle-8.8/bin/gradle build --no-daemon --stacktrace --refresh-dependencies"
+          )
+          ok=0
+          for cmd in "${attempts[@]}"; do
+            echo "::group::$cmd"
+            if eval "$cmd"; then ok=1; echo "::endgroup::"; break; fi
+            echo "::endgroup::"
+            echo "::warning::Failed: $cmd - trying the next fallback"
+            sleep 15
+          done
+          [ "$ok" = 1 ] || exit 1
+
+      - name: Check the jar exists
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          ls -la build/libs
+          ls build/libs/*.jar
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: demise-jar
+          path: ${{ env.PROJECT_DIR }}/build/libs/*.jar
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: build-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/build/reports
+            ${{ env.PROJECT_DIR }}/build/tmp
+          if-no-files-found: ignore
